@@ -1,20 +1,166 @@
-name: service-ci
+﻿name: Scoring Service CI/CD
+
 on:
   push:
     branches: [main]
   pull_request:
+
 permissions:
-  contents: read
+  contents: write
+  packages: write
+
+concurrency:
+  group: scoring-release
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: tbd-scoring-service
+  KUSTOMIZE_REPO: tbd-kustomize-repo
+  KUSTOMIZE_BRANCH: main
+  KUSTOMIZE_DIR: scoring-service/base
+  KUSTOMIZE_IMAGE_NAME: tbd-scoring-service
+
 jobs:
-  test-and-build:
+  scoring-pipeline:
+    name: Scoring Service CI/CD
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout scoring repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements-dev.txt
-      - run: ruff check app tests migrations
-      - run: pytest -q
-      - run: docker build -t service:${{ github.sha }} .
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install scoring dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run Ruff
+        run: ruff check app tests migrations
+
+      - name: Run pytest
+        run: pytest -q
+
+      - name: Generate next scoring version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: version
+        shell: bash
+        run: |
+          git fetch --tags
+
+          LATEST_TAG=$(git tag --list 'v[0-9]*' --sort=-version:refname | head -n 1)
+
+          if [ -z "$LATEST_TAG" ]; then
+            VERSION="1.0.0"
+          else
+            LATEST_VERSION="${LATEST_TAG#v}"
+
+            if [[ ! "$LATEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid existing version tag: $LATEST_TAG"
+              exit 1
+            fi
+
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$LATEST_VERSION"
+            PATCH=$((PATCH + 1))
+            VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Next scoring version: ${VERSION}"
+
+      - name: Prepare container image metadata
+        if: steps.version.outputs.version != ''
+        id: image
+        shell: bash
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "name=${REGISTRY}/${OWNER}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate with GitHub Container Registry
+        if: steps.version.outputs.version != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        if: steps.version.outputs.version != ''
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push scoring image
+        if: steps.version.outputs.version != ''
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ steps.version.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Create and push scoring version tag
+        if: steps.version.outputs.version != ''
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -a "v${VERSION}" -m "Scoring service release ${VERSION}"
+          git push origin "v${VERSION}"
+
+      - name: Checkout Kustomize repository
+        if: steps.version.outputs.version != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/${{ env.KUSTOMIZE_REPO }}
+          ref: ${{ env.KUSTOMIZE_BRANCH }}
+          token: ${{ secrets.KUSTOMIZE_REPO_TOKEN }}
+          path: tbd-kustomize-repo
+
+      - name: Set up Kustomize
+        if: steps.version.outputs.version != ''
+        uses: imranismail/setup-kustomize@v2
+
+      - name: Update scoring image tag
+        if: steps.version.outputs.version != ''
+        working-directory: tbd-kustomize-repo/${{ env.KUSTOMIZE_DIR }}
+        run: |
+          kustomize edit set image \
+            "${{ env.KUSTOMIZE_IMAGE_NAME }}=${{ steps.image.outputs.name }}:${{ steps.version.outputs.version }}"
+
+          echo "Updated scoring image to:"
+          grep -A 3 "images:" kustomization.yaml
+
+      - name: Commit and push Kustomize update
+        if: steps.version.outputs.version != ''
+        working-directory: tbd-kustomize-repo
+        shell: bash
+        env:
+          IMAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add "${KUSTOMIZE_DIR}/kustomization.yaml"
+
+          if git diff --cached --quiet; then
+            echo "No Kustomize changes to commit."
+            exit 0
+          fi
+
+          git commit -m "chore(scoring): update image to ${IMAGE_VERSION}"
+          git push origin "${KUSTOMIZE_BRANCH}"
