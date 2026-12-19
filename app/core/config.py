@@ -1,4 +1,5 @@
 """Environment-backed service configuration."""
+
 from functools import lru_cache
 from typing import Literal
 
@@ -34,7 +35,9 @@ class Settings(BaseSettings):
             if not self.auth_enabled:
                 raise ValueError("AUTH_ENABLED must be true outside development/test")
             if not (self.oidc_issuer and self.oidc_jwks_url and self.oidc_audience):
-                raise ValueError("OIDC_ISSUER, OIDC_JWKS_URL and OIDC_AUDIENCE are required outside development/test")
+                raise ValueError(
+                    "OIDC_ISSUER, OIDC_JWKS_URL and OIDC_AUDIENCE are required outside development/test"
+                )
             if self.events_backend != "dapr":
                 raise ValueError("EVENTS_BACKEND must be dapr outside development/test")
         return self

@@ -1,4 +1,5 @@
 """Keycloak JWT validation and service-level authorization."""
+
 import asyncio
 from dataclasses import dataclass, field
 
@@ -46,7 +47,9 @@ def decode_token(token: str, signing_key: object, settings: Settings) -> Princip
         raise jwt.InvalidTokenError("Token has no subject")
     # The Identity service is the owner of plan/entitlement data. The plan claim
     # must be populated by its Keycloak protocol mapper; Macro never queries profiles.
-    return Principal(str(claims["sub"]), str(claims.get("plan", "free")), _extract_roles(claims), claims.get("email"))
+    return Principal(
+        str(claims["sub"]), str(claims.get("plan", "free")), _extract_roles(claims), claims.get("email")
+    )
 
 
 async def get_current_user(
